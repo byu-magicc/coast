@@ -17,6 +17,14 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
   rather than inside the from-source steps, and in-page links that don't work on the PyPI page
   are replaced. (#62)
 
+### Fixed
+
+- Planned trajectories could pass inside the drone radius, or touch an obstacle. The corridor
+  repair step merged path segments without checking line of sight, so it could replace two thin
+  corridors with one zero-width corridor through an obstacle's inflation. Merges now require a
+  clear line of sight. Over 150 random pillar fields, violations fell from 24 to 1 (0.5 m
+  voxels) and 59 to 1 (0.25 m), with no obstacle contacts. (#52)
+
 ## [0.1.0] - 2026-12-07
 
 First public release of **COAST** (Corridor-Optimized Aerially-Safe Trajectories): a real-time
