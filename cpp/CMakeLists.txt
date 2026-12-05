@@ -117,6 +117,7 @@ add_executable(bspline_tests
     tests/test_voxel_grid.cpp
     tests/test_occupancy_thickness.cpp
     tests/test_heat_field.cpp
+    tests/test_obstacle_queries.cpp
     tests/test_segment_merge.cpp
     tests/test_corridor_clearance.cpp
     tests/test_corridor_clearance_integration.cpp

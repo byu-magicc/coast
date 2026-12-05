@@ -156,6 +156,15 @@ The first release, 0.1.0, will be cut from this section.
   and 8.2%. `SparseVoxelGrid::get_heat()` now returns a dense `mapping::HeatField` instead of an
   `unordered_map`.
 
+- **No KD-tree in the voxel map.** `is_occupied_radius`, `get_obstacles_in_radius` and
+  `nearest_obstacle_distance` now answer from the dense inflation mask the rebuild already
+  builds, instead of from a KD-tree over every inflated cell centre that was rebuilt on each
+  scan. They return exactly the same points (tested against a KD-tree built the old way, on
+  every path through the grid). Mean `update_from_scan` on the simulator's forests went
+  5.1 -> 2.9 ms (easy) and 8.8 -> 5.2 ms (medium), p99 9.5 -> 5.8 and 14.9 -> 9.7 ms; map update
+  plus planning exceeded 20 ms on 0% and 3.8% of cycles. nanoflann is no longer compiled into
+  the library; it stays vendored because the tests use it as the reference.
+
 ### Removed
 
 - The original pure-Python prototype, the `data/` benchmark figures and `requirements.txt`
@@ -165,6 +174,11 @@ The first release, 0.1.0, will be cut from this section.
 
 ### Fixed
 
+- Corridor construction could depend on the order in which the obstacle query returned
+  equally distant points: the face-shrinking pass is greedy and sorted by distance alone with
+  an unstable sort. A constructed tie gave a +x end cap of 2.75 m in one order and 4.0 m in the
+  other. Ties now break on the projected coordinates, so a corridor depends only on the
+  obstacle set.
 - `tools/monte_carlo`: since #57 the geofence is centred on the world origin, and the harness's
   x extent put the wall at 75 m while every goal is at x = 105 m, so no trial could reach its
   goal (every one stalled at about 70% progress).
