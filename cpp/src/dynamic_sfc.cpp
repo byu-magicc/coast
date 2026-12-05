@@ -167,8 +167,18 @@ AsymmetricBoxBuilder::build_bounds(
         }
     }
 
+    // A TOTAL order, not just by distance. The shrink below is greedy -- a point can pull in a
+    // face and so stop a later point from mattering -- so the result depends on the order in
+    // which equally distant points are processed, and on a voxel grid equal distances are the
+    // norm. Sorting by distance alone with std::sort (unstable) left that order to whatever the
+    // obstacle query happened to return, so a different query structure, or even a different
+    // insertion order into the inflated set, could change a corridor. Breaking ties on the
+    // projected coordinates makes the corridor a function of the obstacle SET alone.
     std::sort(projected.begin(), projected.end(),
-              [](const ProjectedPoint& a, const ProjectedPoint& b) { return a.seg_dist < b.seg_dist; });
+              [](const ProjectedPoint& a, const ProjectedPoint& b) {
+                  return std::tie(a.seg_dist, a.proj_x, a.proj_y, a.proj_z) <
+                         std::tie(b.seg_dist, b.proj_x, b.proj_y, b.proj_z);
+              });
 
     // Iteratively shrink the 6 planes
     for (const auto& pt : projected) {
