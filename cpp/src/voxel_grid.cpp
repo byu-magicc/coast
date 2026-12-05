@@ -1,4 +1,6 @@
 #include "voxel_grid.hpp"
+#include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <cmath>
 #include <limits>
@@ -156,66 +158,261 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
     occupied_voxels_inflated_.clear();
     continuous_inflated_bounds_.clear();
     continuous_inflated_bounds_.reserve(occupied_voxels_raw_.size());
+    heat_.clear();
+    inflated_list_.clear();
 
-    const double half = voxel_resolution_ / 2.0;
-    for (const auto& idx : occupied_voxels_raw_) {
-        const Eigen::Vector3d c = to_center(idx);
-        const Eigen::Vector3d lo = c - Eigen::Vector3d::Constant(half + inflation_radius_);
-        const Eigen::Vector3d hi = c + Eigen::Vector3d::Constant(half + inflation_radius_);
-        continuous_inflated_bounds_.emplace_back(lo, hi);
-
-        const Eigen::Vector3i a = to_index(lo);
-        const Eigen::Vector3i b = to_index(hi);
-        for (int x = a.x(); x <= b.x(); ++x)
-            for (int y = a.y(); y <= b.y(); ++y)
-                for (int z = a.z(); z <= b.z(); ++z)
-                    occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
+    if (occupied_voxels_raw_.empty()) {
+        rebuild_kdtree();
+        return;
     }
 
-    // Proximity field, stamped in the SAME pass so it costs one extra shell rather than a
-    // second sweep of the map. Only the cells between the inflated boundary and heat_radius_
-    // beyond it get an entry: anything closer is untraversable, anything further is free.
-    //
-    // Combined with max() rather than summed. Heat is "how close is the nearest obstacle",
-    // which is a property of the cell, not a tally of its neighbours -- adding contributions
-    // would make a cell between two distant trunks look worse than one grazing a single trunk,
-    // which is the opposite of what a clearance cost should say.
-    heat_.clear();
-    if (heat_radius_ > 0.0) {
-        const double halo = inflation_radius_ + heat_radius_;
+    // Every raw voxel inflates to the cells of an axis-aligned box reaching `reach` from its
+    // centre. This stamp is the definition of the inflated set; both paths below reproduce it
+    // exactly, and so does the continuous AABB list the line-of-sight smoother uses.
+    const double half = voxel_resolution_ / 2.0;
+    const double reach = half + inflation_radius_;
+    const bool want_heat = heat_radius_ > 0.0;
+
+    Eigen::Vector3i lo = Eigen::Vector3i::Constant(std::numeric_limits<int>::max());
+    Eigen::Vector3i hi = Eigen::Vector3i::Constant(std::numeric_limits<int>::min());
+    for (const auto& idx : occupied_voxels_raw_) {
+        const Eigen::Vector3d c = to_center(idx);
+        const Eigen::Vector3d blo = c - Eigen::Vector3d::Constant(reach);
+        const Eigen::Vector3d bhi = c + Eigen::Vector3d::Constant(reach);
+        continuous_inflated_bounds_.emplace_back(blo, bhi);
+        lo = lo.cwiseMin(to_index(blo));
+        hi = hi.cwiseMax(to_index(bhi));
+    }
+
+    // The rebuild box: the inflated set's bounding box, padded by the heat stencil's reach (plus
+    // one cell, so every face neighbour of an inflated cell is in the box and the boundary test
+    // needs no bounds check). The stencil reaches heat_radius_ past its seed's distance origin:
+    // the boundary face (half a cell from a boundary seed's centre) or, for the default measure,
+    // the raw voxel's inflation box (half + inflation_radius_ from a raw seed's centre). Either
+    // way it stays inside this pad, because raw seeds lie (half + inflation) inside the box edge.
+    const int heat_cells =
+        want_heat ? static_cast<int>(std::ceil((heat_radius_ + half) / voxel_resolution_)) : 0;
+    const Eigen::Vector3i box_lo = lo - Eigen::Vector3i::Constant(heat_cells + 1);
+    const Eigen::Vector3i dims =
+        (hi - lo) + Eigen::Vector3i::Constant(2 * (heat_cells + 1) + 1);
+    // Product computed only after each factor is known to be small, so it cannot overflow.
+    const auto budget = static_cast<std::uint64_t>(dense_cell_budget_);
+    const bool fits = static_cast<std::uint64_t>(dims.x()) <= budget &&
+                      static_cast<std::uint64_t>(dims.y()) <= budget &&
+                      static_cast<std::uint64_t>(dims.z()) <= budget &&
+                      static_cast<std::uint64_t>(dims.x()) * static_cast<std::uint64_t>(dims.y()) *
+                              static_cast<std::uint64_t>(dims.z()) <= budget;
+
+    if (fits) {
+        // DENSE PATH. Stamp the boxes into a byte mask and hand each inflated cell to the hash
+        // set exactly ONCE. Stamping straight into the set (what this used to do) costs one
+        // hashed insert per box cell -- 125 per raw voxel at the flight inflation, ~10x the
+        // number of distinct cells, since neighbouring boxes overlap almost entirely.
+        const std::size_t sx = static_cast<std::size_t>(dims.x());
+        const std::size_t sxy = sx * static_cast<std::size_t>(dims.y());
+        dense_mask_.assign(sxy * static_cast<std::size_t>(dims.z()), 0);
         for (const auto& idx : occupied_voxels_raw_) {
             const Eigen::Vector3d c = to_center(idx);
-            const Eigen::Vector3i a = to_index(c - Eigen::Vector3d::Constant(half + halo));
-            const Eigen::Vector3i b = to_index(c + Eigen::Vector3d::Constant(half + halo));
-            for (int x = a.x(); x <= b.x(); ++x) {
+            const Eigen::Vector3i a = to_index(c - Eigen::Vector3d::Constant(reach)) - box_lo;
+            const Eigen::Vector3i b = to_index(c + Eigen::Vector3d::Constant(reach)) - box_lo;
+            for (int z = a.z(); z <= b.z(); ++z) {
                 for (int y = a.y(); y <= b.y(); ++y) {
-                    for (int z = a.z(); z <= b.z(); ++z) {
-                        const Eigen::Vector3i cell(x, y, z);
-                        // Inside the inflated set the cell is untraversable; no heat needed.
-                        if (occupied_voxels_inflated_.count(cell)) { continue; }
-                        // Measure from the INFLATED BOUNDARY, not the obstacle centre. The
-                        // inflated set is stamped as a box reaching (half + inflation_radius_)
-                        // from the centre, so subtracting inflation_radius_ alone leaves every
-                        // non-inflated cell already at d >= heat_radius_ and the field comes out
-                        // silently EMPTY -- the two measures have to share an origin.
-                        const double d = (to_center(cell) - c).norm()
-                                       - (half + inflation_radius_);
-                        if (d >= heat_radius_) { continue; }
-                        // Linear falloff, clamped to [0, 1]. Squared falloff was considered but
-                        // linear keeps the gradient non-zero right out to the rim, which is where
-                        // the search most needs a reason to pick the wider gap.
-                        const float h = static_cast<float>(
-                            std::max(0.0, std::min(1.0, 1.0 - d / heat_radius_)));
-                        auto it = heat_.find(cell);
-                        if (it == heat_.end()) { heat_.emplace(cell, h); }
-                        else if (h > it->second) { it->second = h; }
+                    std::size_t l = static_cast<std::size_t>(a.x()) +
+                                    sx * static_cast<std::size_t>(y) +
+                                    sxy * static_cast<std::size_t>(z);
+                    for (int x = a.x(); x <= b.x(); ++x, ++l) {
+                        if (dense_mask_[l]) { continue; }
+                        dense_mask_[l] = 1;
+                        inflated_list_.emplace_back(box_lo.x() + x, box_lo.y() + y,
+                                                    box_lo.z() + z);
                     }
+                }
+            }
+        }
+        occupied_voxels_inflated_.reserve(inflated_list_.size());
+        occupied_voxels_inflated_.insert(inflated_list_.begin(), inflated_list_.end());
+
+        if (want_heat) { build_heat_field(box_lo, dims, /*bounds_checked=*/false); }
+    } else {
+        // FALLBACK. The box would exceed the memory budget, so build the inflated set the
+        // hashed way. Slower, but exact: inflation is a hard constraint and is never truncated.
+        for (const auto& idx : occupied_voxels_raw_) {
+            const Eigen::Vector3d c = to_center(idx);
+            const Eigen::Vector3i a = to_index(c - Eigen::Vector3d::Constant(reach));
+            const Eigen::Vector3i b = to_index(c + Eigen::Vector3d::Constant(reach));
+            for (int x = a.x(); x <= b.x(); ++x)
+                for (int y = a.y(); y <= b.y(); ++y)
+                    for (int z = a.z(); z <= b.z(); ++z)
+                        occupied_voxels_inflated_.insert(Eigen::Vector3i(x, y, z));
+        }
+
+        // The soft cost is confined to a budget-sized cube around the vehicle, which is where
+        // the search starts and spends most of its expansions. Outside it the field reads 0.
+        if (want_heat) {
+            const int side = static_cast<int>(std::floor(std::cbrt(static_cast<double>(budget))));
+            const int s = (side - 1) / 2;
+            if (s >= 1) {
+                const Eigen::Vector3i centre = to_index(last_sensor_origin_);
+                const Eigen::Vector3i box_hi = box_lo + dims - Eigen::Vector3i::Ones();
+                const Eigen::Vector3i clo =
+                    box_lo.cwiseMax(centre - Eigen::Vector3i::Constant(s));
+                const Eigen::Vector3i chi =
+                    box_hi.cwiseMin(centre + Eigen::Vector3i::Constant(s));
+                if ((chi.array() >= clo.array()).all()) {
+                    const Eigen::Vector3i cdims = chi - clo + Eigen::Vector3i::Ones();
+                    const std::size_t sx = static_cast<std::size_t>(cdims.x());
+                    const std::size_t sxy = sx * static_cast<std::size_t>(cdims.y());
+                    dense_mask_.assign(sxy * static_cast<std::size_t>(cdims.z()), 0);
+                    for (const auto& cell : occupied_voxels_inflated_) {
+                        const Eigen::Vector3i l = cell - clo;
+                        if ((l.array() < 0).any() || (l.array() >= cdims.array()).any()) {
+                            continue;
+                        }
+                        dense_mask_[static_cast<std::size_t>(l.x()) +
+                                    sx * static_cast<std::size_t>(l.y()) +
+                                    sxy * static_cast<std::size_t>(l.z())] = 1;
+                        inflated_list_.push_back(cell);
+                    }
+                    build_heat_field(clo, cdims, /*bounds_checked=*/true);
                 }
             }
         }
     }
 
     rebuild_kdtree();
+}
+
+void SparseVoxelGrid::ensure_heat_offsets() {
+    if (heat_offsets_radius_ == heat_radius_ && heat_offsets_res_ == voxel_resolution_ &&
+        heat_offsets_inflation_ == inflation_radius_ &&
+        heat_offsets_boundary_ == heat_from_boundary_) {
+        return;
+    }
+    heat_offsets_radius_ = heat_radius_;
+    heat_offsets_res_ = voxel_resolution_;
+    heat_offsets_inflation_ = inflation_radius_;
+    heat_offsets_boundary_ = heat_from_boundary_;
+    heat_offsets_.clear();
+
+    // A cell at offset o from a seed sits |o|*res from the seed's centre. The heat distance d is
+    // that minus where the measure's origin lies relative to the seed centre:
+    //   default  (raw seeds):      half + inflation_radius_ -- the raw voxel's inflation box,
+    //                              taken as a sphere. Exactly what this field always computed.
+    //   boundary (boundary seeds): half -- the face between the seed and its free neighbour.
+    // The stencil keeps every offset with d < heat_radius_, with the linear falloff precomputed,
+    // so the corners of the bounding cube are never visited.
+    //
+    // Linear rather than SANDO's squared falloff: linear keeps the gradient non-zero right out
+    // to the rim, which is where the search most needs a reason to pick the wider gap.
+    const double half = voxel_resolution_ / 2.0;
+    const double origin = heat_from_boundary_ ? half : half + inflation_radius_;
+    const int r = static_cast<int>(std::ceil((heat_radius_ + origin) / voxel_resolution_));
+    for (int dz = -r; dz <= r; ++dz) {
+        for (int dy = -r; dy <= r; ++dy) {
+            for (int dx = -r; dx <= r; ++dx) {
+                if (dx == 0 && dy == 0 && dz == 0) { continue; }
+                const double d =
+                    std::sqrt(static_cast<double>(dx * dx + dy * dy + dz * dz)) * voxel_resolution_
+                    - origin;
+                if (d >= heat_radius_) { continue; }
+                const float h =
+                    static_cast<float>(std::max(0.0, std::min(1.0, 1.0 - d / heat_radius_)));
+                heat_offsets_.push_back({dx, dy, dz, h});
+            }
+        }
+    }
+}
+
+void SparseVoxelGrid::build_heat_field(const Eigen::Vector3i& lo, const Eigen::Vector3i& dims,
+                                       bool bounds_checked) {
+    // SANDO's construction (sando/include/hgp/map_util.hpp, static heat): each seed stamps a
+    // precomputed spherical stencil into a dense array, and contributions combine by max.
+    // Max, not sum: heat is "how close is the nearest obstacle", a property of the cell. Summing
+    // would make a cell between two distant trunks look worse than one grazing a single trunk.
+    //
+    // Seeds, by measure (see set_heat_from_inflated_boundary):
+    //   default:  every raw voxel. The stencil then reproduces the old per-voxel cube loop
+    //             value for value -- same cells, same distances, same max -- only without the
+    //             hash map and the cube corners, so planning is unchanged.
+    //   boundary: inflated cells with a non-inflated face neighbour, as SANDO seeds. That is
+    //             EXACT, not an approximation: the inflated cell nearest any free cell always
+    //             has a free face neighbour (step from it toward the free cell along an axis
+    //             where they differ -- that cell is strictly closer, so it is not inflated),
+    //             and heat is decreasing in that distance.
+    ensure_heat_offsets();
+
+    heat_.origin = lo;
+    heat_.dims = dims;
+    const std::size_t sx = static_cast<std::size_t>(dims.x());
+    const std::size_t sxy = sx * static_cast<std::size_t>(dims.y());
+    heat_.values.assign(sxy * static_cast<std::size_t>(dims.z()), 0.0f);
+    if (heat_offsets_.empty()) { return; }
+
+    const auto px = static_cast<std::ptrdiff_t>(1);
+    const auto py = static_cast<std::ptrdiff_t>(sx);
+    const auto pz = static_cast<std::ptrdiff_t>(sxy);
+    heat_deltas_.resize(heat_offsets_.size());
+    for (std::size_t k = 0; k < heat_offsets_.size(); ++k) {
+        heat_deltas_[k] = heat_offsets_[k].dx * px + heat_offsets_[k].dy * py +
+                          heat_offsets_[k].dz * pz;
+    }
+
+    float* heat = heat_.values.data();
+    const std::uint8_t* mask = dense_mask_.data();
+
+    auto stamp = [&](const Eigen::Vector3i& l) {
+        const std::ptrdiff_t lin = l.x() * px + l.y() * py + l.z() * pz;
+        if (!bounds_checked) {
+            // The box is padded past the stencil's reach, so every target is in range.
+            for (std::size_t k = 0; k < heat_offsets_.size(); ++k) {
+                const std::ptrdiff_t t = lin + heat_deltas_[k];
+                if (mask[t]) { continue; }   // untraversable; never charged
+                if (heat_offsets_[k].h > heat[t]) { heat[t] = heat_offsets_[k].h; }
+            }
+            return;
+        }
+        for (std::size_t k = 0; k < heat_offsets_.size(); ++k) {
+            const HeatOffset& o = heat_offsets_[k];
+            const int x = l.x() + o.dx, y = l.y() + o.dy, z = l.z() + o.dz;
+            if (x < 0 || y < 0 || z < 0 || x >= dims.x() || y >= dims.y() || z >= dims.z()) {
+                continue;
+            }
+            const std::ptrdiff_t t = lin + heat_deltas_[k];
+            if (mask[t]) { continue; }
+            if (o.h > heat[t]) { heat[t] = o.h; }
+        }
+    };
+    auto in_box = [&](const Eigen::Vector3i& l) {
+        return l.x() >= 0 && l.y() >= 0 && l.z() >= 0 &&
+               l.x() < dims.x() && l.y() < dims.y() && l.z() < dims.z();
+    };
+
+    if (!heat_from_boundary_) {
+        for (const auto& idx : occupied_voxels_raw_) {
+            const Eigen::Vector3i l = idx - lo;
+            if (bounds_checked && !in_box(l)) { continue; }   // clipped box: outside it reads 0
+            stamp(l);
+        }
+        return;
+    }
+
+    const std::ptrdiff_t face[6] = {px, -px, py, -py, pz, -pz};
+    for (const auto& cell : inflated_list_) {
+        const Eigen::Vector3i l = cell - lo;
+        const std::ptrdiff_t lin = l.x() * px + l.y() * py + l.z() * pz;
+        bool boundary = false;
+        if (bounds_checked) {
+            // A clipped box can cut through the obstacles; treat its walls as open. An extra
+            // seed is harmless -- it is a real inflated cell, so it never overstates proximity.
+            for (int axis = 0; axis < 3 && !boundary; ++axis) {
+                if (l[axis] == 0 || l[axis] == dims[axis] - 1) { boundary = true; }
+            }
+        }
+        for (int k = 0; k < 6 && !boundary; ++k) {
+            if (!mask[lin + face[k]]) { boundary = true; }
+        }
+        if (boundary) { stamp(l); }
+    }
 }
 
 void SparseVoxelGrid::raycast_mark_free(const Eigen::Vector3d& origin,
@@ -350,9 +547,7 @@ void SparseVoxelGrid::compute_unknown_frontier() const {
 }
 
 double SparseVoxelGrid::heat_at(const Eigen::Vector3i& idx) const {
-    if (heat_.empty()) { return 0.0; }
-    auto it = heat_.find(idx);
-    return it == heat_.end() ? 0.0 : static_cast<double>(it->second);
+    return static_cast<double>(heat_.at(idx));
 }
 
 bool SparseVoxelGrid::is_free(const Eigen::Vector3i& idx) const {

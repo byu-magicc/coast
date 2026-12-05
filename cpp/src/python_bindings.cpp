@@ -468,6 +468,7 @@ fields as keyword arguments: FrontEndConfig(v_max=4.0, planning_horizon=15.0).
     CFG_FIELD(astar_clearance_cost);
     CFG_FIELD(heat_radius);
     CFG_FIELD(heat_weight);
+    CFG_FIELD(heat_from_inflated_boundary);
     CFG_FIELD(astar_heuristic_weight);
     CFG_FIELD(astar_soft_obstacle_cost);
     CFG_FIELD(astar_min_segment_voxels);
