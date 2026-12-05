@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <unordered_map>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include "../deps/nanoflann.hpp"
@@ -27,6 +28,54 @@ struct Vector3iHash {
         h = (h ^ static_cast<std::uint32_t>(v.y())) * 1099511628211ULL;
         h = (h ^ static_cast<std::uint32_t>(v.z())) * 1099511628211ULL;
         return h;
+    }
+};
+
+// ==========================================
+// Dense proximity ("heat") field
+// ==========================================
+/**
+ * Proximity cost per cell, in [0, 1], stored DENSELY over the box spanned by the inflated
+ * obstacles plus the heat halo, and 0 everywhere outside it.
+ *
+ * Dense, not hashed, because building the field is a scatter: a few hundred stencil cells per
+ * boundary voxel, combined by max. As an unordered_map every one of those writes was a hash
+ * find/emplace plus a probe of the inflated set, and that scatter was ~75% of
+ * update_from_scan. As an array it is a load, a compare and a store. The box follows the map
+ * window, so it stays small (~10^5 cells for a 15 m window at 0.5 m); see
+ * SparseVoxelGrid::set_dense_cell_budget for the bound.
+ */
+struct HeatField {
+    Eigen::Vector3i origin = Eigen::Vector3i::Zero();   ///< grid index of local cell (0, 0, 0)
+    Eigen::Vector3i dims = Eigen::Vector3i::Zero();     ///< extent of the box, in cells
+    std::vector<float> values;                          ///< x fastest, then y, then z
+
+    bool empty() const { return values.empty(); }
+
+    float at(const Eigen::Vector3i& idx) const {
+        if (values.empty()) { return 0.0f; }
+        const Eigen::Vector3i l = idx - origin;
+        if (l.x() < 0 || l.y() < 0 || l.z() < 0 ||
+            l.x() >= dims.x() || l.y() >= dims.y() || l.z() >= dims.z()) {
+            return 0.0f;
+        }
+        return values[static_cast<std::size_t>(l.x()) +
+                      static_cast<std::size_t>(dims.x()) *
+                          (static_cast<std::size_t>(l.y()) +
+                           static_cast<std::size_t>(dims.y()) * static_cast<std::size_t>(l.z()))];
+    }
+
+    /// Cells carrying a non-zero cost. O(box); for diagnostics and tests, not the hot path.
+    std::size_t count_nonzero() const {
+        std::size_t n = 0;
+        for (float v : values) { n += (v > 0.0f) ? 1 : 0; }
+        return n;
+    }
+
+    void clear() {
+        values.clear();
+        origin.setZero();
+        dims.setZero();
     }
 };
 
@@ -211,8 +260,23 @@ public:
 
     /**
      * Proximity cost in [0, 1] for a traversable cell: 1 at the inflated obstacle boundary,
-     * decaying to 0 at heat_radius beyond it. 0 everywhere else, including inside the inflated
-     * set (which is untraversable anyway) and when the field is disabled.
+     * decaying linearly to 0 at heat_radius beyond it. 0 everywhere else, including inside the
+     * inflated set (which is untraversable anyway) and when the field is disabled.
+     *
+     * HOW DISTANCE IS MEASURED -- read this before tuning heat_radius. By default it is the
+     * distance from a raw obstacle voxel's centre minus (res / 2 + inflation), i.e. from the
+     * voxel's inflation box taken as a SPHERE. But inflation is stamped as a CUBE, so the nearest
+     * flyable cell already sits some way into that halo: at 0.5 m voxels and 0.69 m inflation it
+     * is 0.56 m in. Consequences: any heat_radius <= 0.56 there gives an EMPTY field (while still
+     * paying to build it), and the default 1.0 m peaks at 0.44 in a shell one voxel thick.
+     *
+     * set_heat_from_inflated_boundary(true) measures from the inflated boundary FACE instead, as
+     * the documentation always described: the first flyable cell reads 1 - (res / 2) /
+     * heat_radius and the halo really is heat_radius wide. It is NOT the default because it
+     * changes which routes A* takes, and in the offline forest benchmark those routes hit the
+     * open corridor-containment gaps more often: over 80 paired 100 x 40 m forests at 15%
+     * density, collisions went 3 -> 5 at the same weight and to 10 at heat_radius 2.0 /
+     * heat_weight 1.4. Revisit it once those gaps are closed.
      *
      * This is the soft half of obstacle avoidance. The inflated set is a BINARY test -- a cell is
      * flyable or it is not -- so a search using it alone has no reason to prefer the middle of a
@@ -231,6 +295,18 @@ public:
      * Sets the halo width, in metres, over which heat decays from 1 to 0 beyond the inflated
      * boundary. <= 0 disables the field entirely and costs nothing to maintain.
      */
+    /**
+     * Measure heat from the inflated boundary face rather than from raw voxel centres; see
+     * heat_at. Off by default.
+     */
+    void set_heat_from_inflated_boundary(bool on) {
+        if (on != heat_from_boundary_) {
+            heat_from_boundary_ = on;
+            occupied_dirty_ = true;
+        }
+    }
+    bool heat_from_inflated_boundary() const { return heat_from_boundary_; }
+
     void set_heat_radius(double radius_m) {
         if (radius_m != heat_radius_) {
             heat_radius_ = radius_m;
@@ -238,7 +314,23 @@ public:
         }
     }
     double heat_radius() const { return heat_radius_; }
-    const std::unordered_map<Eigen::Vector3i, float, Vector3iHash>& get_heat() const { return heat_; }
+    const HeatField& get_heat() const { return heat_; }
+
+    /**
+     * Upper bound, in cells, on the dense scratch box the derived-structure rebuild works in
+     * (one byte of inflation mask plus one float of heat per cell, so the default 8M cells is
+     * at most ~40 MB, and ~10^5 cells in practice for a 15 m window at 0.5 m).
+     *
+     * Beyond it -- a very large window, a fine resolution, or accumulation with no window --
+     * the inflated set is built by the exact hashed path instead, and the heat field is
+     * confined to a budget-sized cube around the last sensor origin. Inflation is never
+     * truncated; only the soft cost can be.
+     */
+    void set_dense_cell_budget(std::size_t cells) {
+        dense_cell_budget_ = cells;
+        occupied_dirty_ = true;
+    }
+    std::size_t dense_cell_budget() const { return dense_cell_budget_; }
 
     /**
      * O(log N) query: Distance to the nearest inflated obstacle voxel center.
@@ -308,8 +400,20 @@ private:
     /** Drops accumulated cells outside map_window_radius_ of the sensor. */
     void prune_to_window(const Eigen::Vector3d& sensor_origin);
 
-    /** Rebuilds the inflated set, continuous bounds and KD-tree from occupied_voxels_raw_. */
+    /** Rebuilds the inflated set, continuous bounds, heat field and KD-tree from
+     *  occupied_voxels_raw_. */
     void rebuild_derived_from_occupied();
+
+    /**
+     * Stamps the heat field over the box [lo, lo + dims). Expects dense_mask_ to mark the
+     * inflated cells of that box and inflated_list_ to hold them. bounds_checked is needed
+     * only when the box was clipped to the budget and so may cut through the stencil.
+     */
+    void build_heat_field(const Eigen::Vector3i& lo, const Eigen::Vector3i& dims,
+                          bool bounds_checked);
+
+    /** Recomputes heat_offsets_ if the radius or resolution changed since it was built. */
+    void ensure_heat_offsets();
 
     /** Recomputes unknown_frontier_ from the current free/occupied sets. */
     void compute_unknown_frontier() const;
@@ -338,11 +442,25 @@ private:
     mutable std::vector<Eigen::Vector3d> unknown_frontier_;
     mutable bool frontier_dirty_ = true;
 
-    /// Proximity cost per cell, in [0, 1]. Only populated in the shell between the inflated
-    /// boundary and heat_radius_ beyond it -- cells deeper in are untraversable and cells
-    /// further out are free of charge, so neither needs an entry.
-    std::unordered_map<Eigen::Vector3i, float, Vector3iHash> heat_;
+    /// Proximity cost per cell, in [0, 1]; non-zero only in the shell between the inflated
+    /// boundary and heat_radius_ beyond it. See HeatField.
+    HeatField heat_;
     double heat_radius_ = 0.0;   ///< 0 disables; see set_heat_radius()
+
+    /// One stencil entry: a cell offset and the heat it receives from a boundary seed there.
+    struct HeatOffset { int dx, dy, dz; float h; };
+    bool heat_from_boundary_ = false;        ///< see set_heat_from_inflated_boundary()
+    std::vector<HeatOffset> heat_offsets_;   ///< cached; see ensure_heat_offsets()
+    double heat_offsets_radius_ = -1.0;
+    double heat_offsets_res_ = -1.0;
+    double heat_offsets_inflation_ = -1.0;
+    bool heat_offsets_boundary_ = false;
+
+    // Scratch for the dense rebuild, kept as members so capacity is reused across scans.
+    std::vector<std::uint8_t> dense_mask_;        ///< 1 = inflated, over the rebuild box
+    std::vector<Eigen::Vector3i> inflated_list_;  ///< inflated cells of the rebuild box
+    std::vector<std::ptrdiff_t> heat_deltas_;     ///< linear offsets for the current box
+    std::size_t dense_cell_budget_ = 8u * 1024u * 1024u;
 
     double occupancy_thickness_ = 0.0;
     bool accumulate_ = true;

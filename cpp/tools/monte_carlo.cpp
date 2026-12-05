@@ -197,7 +197,11 @@ FrontEndConfig base_config(double v_max, bool collinear, double margin = g_margi
   // overrode that default and made a whole density sweep run with the repair OFF.
   if (repair_width >= 0.0) { c.sfc_min_usable_width = repair_width; }
   c.min_altitude = 0.1;  c.max_altitude = 6.0;   // vehicle surface limits; radius added internally
-  c.map_bounds = Eigen::Vector3d(kFieldX * 1.5, kFieldY * 2.0, 15.0);
+  // The geofence is a box CENTRED ON THE WORLD ORIGIN (since #57; it used to follow the
+  // vehicle). kFieldX * 1.5 = 150 put the x wall at 75 m while every goal is at x = 105 m,
+  // so no trial could reach the goal and every one ended as a stall at ~70% progress.
+  // x now spans the whole route; y keeps the old +/-40 m fence around the 40 m-wide field.
+  c.map_bounds = Eigen::Vector3d(2.0 * (kFieldX + 15.0), kFieldY * 2.0, 15.0);
   // COMMAND-LINE OVERRIDES GO LAST.
   //
   // This function assigns some fields more than once, so an override placed mid-body is silently
