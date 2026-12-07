@@ -273,10 +273,12 @@ public:
      * set_heat_from_inflated_boundary(true) measures from the inflated boundary FACE instead, as
      * the documentation always described: the first flyable cell reads 1 - (res / 2) /
      * heat_radius and the halo really is heat_radius wide. It is NOT the default because it
-     * changes which routes A* takes, and in the offline forest benchmark those routes hit the
-     * open corridor-containment gaps more often: over 80 paired 100 x 40 m forests at 15%
-     * density, collisions went 3 -> 5 at the same weight and to 10 at heat_radius 2.0 /
-     * heat_weight 1.4. Revisit it once those gaps are closed.
+     * changes which routes A* takes, and in the offline forest benchmark those routes collided
+     * more often: over 80 paired 100 x 40 m forests at 15% density, 1 -> 4 at the same weight.
+     * The cause was not the heat field. After a soft-obstacle A* pass, sfc_smoother() smoothed
+     * the planner's stored path -- the whole soft path, through the obstacle -- instead of the
+     * truncated one, and the boundary measure's routes reached that pass more often. With that
+     * fixed, neither measure collided in the same 80 forests. Revisit the default then.
      *
      * This is the soft half of obstacle avoidance. The inflated set is a BINARY test -- a cell is
      * flyable or it is not -- so a search using it alone has no reason to prefer the middle of a
