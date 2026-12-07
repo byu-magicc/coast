@@ -10,8 +10,7 @@ namespace trajectory_planner {
 namespace mapping {
 
 SparseVoxelGrid::SparseVoxelGrid(double resolution, double inflation_radius)
-    : voxel_resolution_(resolution), inflation_radius_(inflation_radius),
-      kd_adaptor_(nullptr), kdtree_(nullptr) {}
+    : voxel_resolution_(resolution), inflation_radius_(inflation_radius) {}
 
 void SparseVoxelGrid::update_from_scan(const Eigen::Vector3d& sensor_origin,
                                        const std::vector<Eigen::Vector3d>& hits) {
@@ -161,8 +160,13 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
     heat_.clear();
     inflated_list_.clear();
 
+    // Query state follows the rebuild; set below for whichever path runs.
+    mask_dims_.setZero();
+    mask_covers_all_ = false;
+    has_inflated_ = false;
+
     if (occupied_voxels_raw_.empty()) {
-        rebuild_kdtree();
+        mask_covers_all_ = true;   // nothing is inflated anywhere
         return;
     }
 
@@ -183,6 +187,9 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
         lo = lo.cwiseMin(to_index(blo));
         hi = hi.cwiseMax(to_index(bhi));
     }
+    inflated_lo_ = lo;
+    inflated_hi_ = hi;
+    has_inflated_ = true;
 
     // The rebuild box: the inflated set's bounding box, padded by the heat stencil's reach (plus
     // one cell, so every face neighbour of an inflated cell is in the box and the boundary test
@@ -231,6 +238,9 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
         }
         occupied_voxels_inflated_.reserve(inflated_list_.size());
         occupied_voxels_inflated_.insert(inflated_list_.begin(), inflated_list_.end());
+        mask_origin_ = box_lo;
+        mask_dims_ = dims;
+        mask_covers_all_ = true;
 
         if (want_heat) { build_heat_field(box_lo, dims, /*bounds_checked=*/false); }
     } else {
@@ -273,13 +283,13 @@ void SparseVoxelGrid::rebuild_derived_from_occupied() {
                                     sxy * static_cast<std::size_t>(l.z())] = 1;
                         inflated_list_.push_back(cell);
                     }
+                    mask_origin_ = clo;   // exact inside the cube; hash set outside it
+                    mask_dims_ = cdims;
                     build_heat_field(clo, cdims, /*bounds_checked=*/true);
                 }
             }
         }
     }
-
-    rebuild_kdtree();
 }
 
 void SparseVoxelGrid::ensure_heat_offsets() {
@@ -563,7 +573,6 @@ void SparseVoxelGrid::update_from_obstacles(const std::vector<ObstacleBox>& obst
     occupied_voxels_inflated_.clear();
     occupied_voxels_raw_.clear();
     continuous_inflated_bounds_.clear();
-    inflated_centers_.clear();
 
     for (const auto& obstacle : obstacles) {
         // Inflated bounds
@@ -618,25 +627,98 @@ void SparseVoxelGrid::update_from_obstacles(const std::vector<ObstacleBox>& obst
 
     // This path builds the derived structures itself, so nothing is left pending.
     occupied_dirty_ = false;
-    rebuild_kdtree();
+    index_inflated_for_queries();
 }
 
-void SparseVoxelGrid::rebuild_kdtree() {
-    inflated_centers_.clear();
-    inflated_centers_.reserve(occupied_voxels_inflated_.size());
-    for (const auto& idx : occupied_voxels_inflated_) {
-        Eigen::Vector3d pt = idx.cast<double>() * voxel_resolution_
-                             + Eigen::Vector3d::Constant(voxel_resolution_ / 2.0);
-        inflated_centers_.push_back(pt);
+void SparseVoxelGrid::index_inflated_for_queries() {
+    mask_dims_.setZero();
+    mask_covers_all_ = false;
+    has_inflated_ = !occupied_voxels_inflated_.empty();
+    if (!has_inflated_) {
+        mask_covers_all_ = true;
+        return;
     }
+    Eigen::Vector3i lo = Eigen::Vector3i::Constant(std::numeric_limits<int>::max());
+    Eigen::Vector3i hi = Eigen::Vector3i::Constant(std::numeric_limits<int>::min());
+    for (const auto& c : occupied_voxels_inflated_) {
+        lo = lo.cwiseMin(c);
+        hi = hi.cwiseMax(c);
+    }
+    inflated_lo_ = lo;
+    inflated_hi_ = hi;
 
-    if (!inflated_centers_.empty()) {
-        kd_adaptor_ = std::make_unique<Vector3dAdaptor>(inflated_centers_);
-        kdtree_ = std::make_unique<KDTreeType>(3, *kd_adaptor_, nanoflann::KDTreeSingleIndexAdaptorParams(10 /* max leaf */));
-        kdtree_->buildIndex();
-    } else {
-        kdtree_.reset();
-        kd_adaptor_.reset();
+    const Eigen::Vector3i dims = hi - lo + Eigen::Vector3i::Ones();
+    const auto budget = static_cast<std::uint64_t>(dense_cell_budget_);
+    if (static_cast<std::uint64_t>(dims.x()) > budget ||
+        static_cast<std::uint64_t>(dims.y()) > budget ||
+        static_cast<std::uint64_t>(dims.z()) > budget ||
+        static_cast<std::uint64_t>(dims.x()) * static_cast<std::uint64_t>(dims.y()) *
+                static_cast<std::uint64_t>(dims.z()) > budget) {
+        return;   // queries use the hash set
+    }
+    const std::size_t sx = static_cast<std::size_t>(dims.x());
+    const std::size_t sxy = sx * static_cast<std::size_t>(dims.y());
+    dense_mask_.assign(sxy * static_cast<std::size_t>(dims.z()), 0);
+    for (const auto& c : occupied_voxels_inflated_) {
+        const Eigen::Vector3i l = c - lo;
+        dense_mask_[static_cast<std::size_t>(l.x()) + sx * static_cast<std::size_t>(l.y()) +
+                    sxy * static_cast<std::size_t>(l.z())] = 1;
+    }
+    mask_origin_ = lo;
+    mask_dims_ = dims;
+    mask_covers_all_ = true;
+}
+
+bool SparseVoxelGrid::inflated_at(const Eigen::Vector3i& cell) const {
+    const Eigen::Vector3i l = cell - mask_origin_;
+    if (l.x() >= 0 && l.y() >= 0 && l.z() >= 0 &&
+        l.x() < mask_dims_.x() && l.y() < mask_dims_.y() && l.z() < mask_dims_.z()) {
+        return dense_mask_[static_cast<std::size_t>(l.x()) +
+                           static_cast<std::size_t>(mask_dims_.x()) *
+                               (static_cast<std::size_t>(l.y()) +
+                                static_cast<std::size_t>(mask_dims_.y()) *
+                                    static_cast<std::size_t>(l.z()))] != 0;
+    }
+    if (mask_covers_all_) { return false; }
+    return occupied_voxels_inflated_.count(cell) > 0;
+}
+
+template <class F>
+void SparseVoxelGrid::for_each_inflated_in_ball(const Eigen::Vector3d& p, double r, F&& f) const {
+    if (!has_inflated_ || !(r > 0.0)) { return; }
+    const double res = voxel_resolution_;
+    const double half = res / 2.0;
+    // Cells whose centre (i + 1/2) * res lies within [p - r, p + r] on every axis, widened by one
+    // cell so rounding in the index arithmetic can never drop a candidate; the distance test
+    // below is what decides. Clipped to the inflated set's bounding box.
+    Eigen::Vector3i lo, hi;
+    for (int a = 0; a < 3; ++a) {
+        lo[a] = std::max(inflated_lo_[a],
+                         static_cast<int>(std::ceil((p[a] - r - half) / res)) - 1);
+        hi[a] = std::min(inflated_hi_[a],
+                         static_cast<int>(std::floor((p[a] + r - half) / res)) + 1);
+        if (lo[a] > hi[a]) { return; }
+    }
+    const double r2 = r * r;
+    for (int z = lo.z(); z <= hi.z(); ++z) {
+        for (int y = lo.y(); y <= hi.y(); ++y) {
+            for (int x = lo.x(); x <= hi.x(); ++x) {
+                const Eigen::Vector3i cell(x, y, z);
+                if (!inflated_at(cell)) { continue; }
+                // Same centre and the same left-to-right sum as nanoflann's L2_Simple_Adaptor,
+                // so a point on the boundary is classified exactly as the KD-tree classified it.
+                const Eigen::Vector3d c =
+                    cell.cast<double>() * res + Eigen::Vector3d::Constant(half);
+                const double dx = p.x() - c.x(), dy = p.y() - c.y(), dz = p.z() - c.z();
+                double d2 = 0.0;
+                d2 += dx * dx;
+                d2 += dy * dy;
+                d2 += dz * dz;
+                if (d2 < r2) {
+                    if (!f(c, d2)) { return; }   // callback returns false to stop early
+                }
+            }
+        }
     }
 }
 
@@ -649,52 +731,79 @@ bool SparseVoxelGrid::is_occupied_raw(const Eigen::Vector3i& idx) const {
 }
 
 double SparseVoxelGrid::nearest_obstacle_distance(const Eigen::Vector3d& pt) const {
-    if (!kdtree_ || inflated_centers_.empty()) {
-        return std::numeric_limits<double>::infinity();
+    const double kInf = std::numeric_limits<double>::infinity();
+    if (!has_inflated_) { return kInf; }
+    const double res = voxel_resolution_;
+    const double half = res / 2.0;
+
+    // Search Chebyshev rings of cells around the cell containing pt. Every cell in ring k has a
+    // centre at least (k - 1/2) * res from pt (pt is within half a cell of its own cell's
+    // centre), so once the best distance found is no more than that, no later ring can beat it.
+    const Eigen::Vector3i c0 = to_index(pt);
+    int k_start = 0, k_max = 0;
+    for (int a = 0; a < 3; ++a) {
+        k_start = std::max(k_start, std::max(inflated_lo_[a] - c0[a], c0[a] - inflated_hi_[a]));
+        k_max = std::max(k_max, std::max(std::abs(inflated_lo_[a] - c0[a]),
+                                         std::abs(inflated_hi_[a] - c0[a])));
     }
-    
-    double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-    unsigned int out_index = 0;
-    double out_dist_sq = 0.0;
-    
-    kdtree_->knnSearch(&query_pt[0], 1, &out_index, &out_dist_sq);
-    return std::sqrt(out_dist_sq);
+    double best = kInf;   // squared
+    for (int k = std::max(0, k_start); k <= k_max; ++k) {
+        if (best < kInf && std::sqrt(best) <= (k - 0.5) * res) { break; }
+        const int zlo = std::max(c0.z() - k, inflated_lo_.z()), zhi = std::min(c0.z() + k, inflated_hi_.z());
+        const int ylo = std::max(c0.y() - k, inflated_lo_.y()), yhi = std::min(c0.y() + k, inflated_hi_.y());
+        for (int z = zlo; z <= zhi; ++z) {
+            for (int y = ylo; y <= yhi; ++y) {
+                const bool on_face = std::abs(z - c0.z()) == k || std::abs(y - c0.y()) == k;
+                // On a z or y face the whole x row is in the ring; elsewhere only its two ends.
+                const int xs[2] = {c0.x() - k, c0.x() + k};
+                const int xlo = std::max(c0.x() - k, inflated_lo_.x());
+                const int xhi = std::min(c0.x() + k, inflated_hi_.x());
+                auto visit = [&](int x) {
+                    const Eigen::Vector3i cell(x, y, z);
+                    if (!inflated_at(cell)) { return; }
+                    const Eigen::Vector3d c =
+                        cell.cast<double>() * res + Eigen::Vector3d::Constant(half);
+                    const double dx = pt.x() - c.x(), dy = pt.y() - c.y(), dz = pt.z() - c.z();
+                    double d2 = 0.0;
+                    d2 += dx * dx;
+                    d2 += dy * dy;
+                    d2 += dz * dz;
+                    if (d2 < best) { best = d2; }
+                };
+                if (on_face) {
+                    for (int x = xlo; x <= xhi; ++x) { visit(x); }
+                } else {
+                    for (int x : xs) {
+                        if (x >= inflated_lo_.x() && x <= inflated_hi_.x() && (k > 0 || x == xs[0])) {
+                            visit(x);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return std::sqrt(best);
 }
 
 bool SparseVoxelGrid::is_occupied_radius(const Eigen::Vector3d& pt, double radius) const {
-    if (!kdtree_ || inflated_centers_.empty()) {
-        return false;
-    }
-    
-    double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-    double search_radius = radius * radius; // nanoflann uses squared radius
-    std::vector<nanoflann::ResultItem<uint32_t, double>> ret_matches;
-    
-    nanoflann::SearchParameters params;
-    size_t nMatches = kdtree_->radiusSearch(&query_pt[0], search_radius, ret_matches, params);
-    
-    return nMatches > 0;
+    bool hit = false;
+    for_each_inflated_in_ball(pt, radius, [&](const Eigen::Vector3d&, double) {
+        hit = true;
+        return false;   // one is enough
+    });
+    return hit;
 }
 
 std::vector<Eigen::Vector3d> SparseVoxelGrid::get_obstacles_in_radius(const Eigen::Vector3d& pt, double radius) const {
     std::vector<Eigen::Vector3d> result;
     double search_radius_sq = radius * radius;
     
-    // 1. Physical Obstacles
-    if (kdtree_ && !inflated_centers_.empty()) {
-        double query_pt[3] = {pt.x(), pt.y(), pt.z()};
-        std::vector<nanoflann::ResultItem<uint32_t, double>> ret_matches;
-        nanoflann::SearchParameters params;
-        
-        kdtree_->radiusSearch(&query_pt[0], search_radius_sq, ret_matches, params);
-        
-        result.reserve(ret_matches.size() + virtual_obstacles_.size());
-        for (const auto& match : ret_matches) {
-            result.push_back(inflated_centers_[match.first]);
-        }
-    } else {
-        result.reserve(virtual_obstacles_.size());
-    }
+    // 1. Physical obstacles: every inflated cell centre in the ball.
+    for_each_inflated_in_ball(pt, radius, [&](const Eigen::Vector3d& c, double) {
+        result.push_back(c);
+        return true;
+    });
+    result.reserve(result.size() + virtual_obstacles_.size());
 
     // 2. Unknown-space frontier -- OPT-IN, see set_frontier_blocks_corridors().
     //

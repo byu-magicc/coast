@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include "../deps/nanoflann.hpp"
 
 namespace trajectory_planner {
 namespace mapping {
@@ -89,22 +88,7 @@ struct ObstacleBox {
 };
 
 // ==========================================
-// Adaptor for nanoflann KD-Tree
-// ==========================================
-struct Vector3dAdaptor {
-    const std::vector<Eigen::Vector3d>& pts;
-    Vector3dAdaptor(const std::vector<Eigen::Vector3d>& pts_) : pts(pts_) {}
-    inline size_t kdtree_get_point_count() const { return pts.size(); }
-    inline double kdtree_get_pt(const size_t idx, const size_t dim) const { return pts[idx](dim); }
-    template <class BBOX> bool kdtree_get_bbox(BBOX&) const { return false; }
-};
-
-using KDTreeType = nanoflann::KDTreeSingleIndexAdaptor<
-    nanoflann::L2_Simple_Adaptor<double, Vector3dAdaptor>, 
-    Vector3dAdaptor, 3>;
-
-// ==========================================
-// SparseVoxelGrid (Incremental + KD-Tree)
+// SparseVoxelGrid
 // ==========================================
 class SparseVoxelGrid {
 public:
@@ -112,7 +96,7 @@ public:
 
     /**
      * Incrementally updates the grid from a new set of obstacles.
-     * Clears old data and repopulates, rebuilding the KD-tree.
+     * Clears old data and repopulates, rebuilding the inflated set and its query index.
      *
      * NOTE: this marks OCCUPIED cells only. Every other cell is left UNKNOWN, because a
      * bare list of obstacle boxes carries no information about what was *observed to be
@@ -334,20 +318,32 @@ public:
     }
     std::size_t dense_cell_budget() const { return dense_cell_budget_; }
 
+    // The three proximity queries below answer from the dense inflation mask the rebuild already
+    // builds (see set_dense_cell_budget), by visiting the cells inside the query ball. They used
+    // to go through a KD-tree over every inflated cell centre, rebuilt from scratch on each scan
+    // -- tens of thousands of points, and the largest cost left in update_from_scan once the heat
+    // field was made dense. A centre counts as "within r" exactly when nanoflann's radius search
+    // counted it: dx*dx + dy*dy + dz*dz < r*r, so results are the same point sets as before.
+    // Outside the mask (over budget, or the static-obstacle path when it does not fit) they fall
+    // back to the inflated hash set, which is exact but slower for large radii.
+
     /**
-     * O(log N) query: Distance to the nearest inflated obstacle voxel center.
-     * Returns infinity if grid is empty.
+     * Distance from pt to the nearest inflated obstacle voxel centre; infinity if there is none.
+     * Searches outward in rings of cells, so it costs O(d^3 / res^3) for a nearest obstacle d
+     * away.
      */
     double nearest_obstacle_distance(const Eigen::Vector3d& pt) const;
 
     /**
-     * O(log N) query: Returns true if there is an inflated obstacle voxel 
-     * within the given radius of pt.
+     * True if an inflated obstacle voxel centre lies strictly within radius of pt. O(cells in
+     * the ball): a handful for the half-voxel collision checks the vehicle runs every cycle.
      */
     bool is_occupied_radius(const Eigen::Vector3d& pt, double radius) const;
 
     /**
-     * O(log N) query: Returns all inflated obstacle centers within radius.
+     * Every inflated obstacle centre strictly within radius of pt (plus the virtual obstacles and,
+     * if enabled, the unknown frontier). O(cells in the ball, clipped to the occupied region).
+     * No particular order; the corridor builder sorts what it needs.
      */
     std::vector<Eigen::Vector3d> get_obstacles_in_radius(const Eigen::Vector3d& pt, double radius) const;
 
@@ -374,7 +370,7 @@ public:
      * the same gap: a fully-known map is not the map the planner had. Restoring the real one
      * turns an unreproducible flight bug into an offline test.
      *
-     * Only the raw sets are stored: the inflated set, continuous bounds, KD-tree and heat field
+     * Only the raw sets are stored: the inflated set, continuous bounds, query mask and heat field
      * are all pure functions of them (see rebuild_derived_from_occupied).
      */
     void restore_from_snapshot(const std::unordered_set<Eigen::Vector3i, Vector3iHash>& occupied,
@@ -391,7 +387,17 @@ public:
     std::size_t num_raw() const { return occupied_voxels_raw_.size(); }
 
 private:
-    void rebuild_kdtree();
+    /** True if cell is in the inflated set: the dense mask where it covers the cell, otherwise
+     *  the hash set. */
+    bool inflated_at(const Eigen::Vector3i& cell) const;
+
+    /** Calls f(centre, squared_distance) for every inflated cell centre strictly within r of p. */
+    template <class F>
+    void for_each_inflated_in_ball(const Eigen::Vector3d& p, double r, F&& f) const;
+
+    /** After the inflated set is (re)built outside rebuild_derived_from_occupied: records its
+     *  bounding box and, if it fits the budget, indexes it in the dense mask for the queries. */
+    void index_inflated_for_queries();
 
     /**
      * Marks every cell a beam passes through as FREE, stopping before the return cell, and
@@ -402,7 +408,7 @@ private:
     /** Drops accumulated cells outside map_window_radius_ of the sensor. */
     void prune_to_window(const Eigen::Vector3d& sensor_origin);
 
-    /** Rebuilds the inflated set, continuous bounds, heat field and KD-tree from
+    /** Rebuilds the inflated set, continuous bounds, heat field and query mask from
      *  occupied_voxels_raw_. */
     void rebuild_derived_from_occupied();
 
@@ -463,12 +469,21 @@ private:
     std::vector<Eigen::Vector3i> inflated_list_;  ///< inflated cells of the rebuild box
     std::vector<std::ptrdiff_t> heat_deltas_;     ///< linear offsets for the current box
     std::size_t dense_cell_budget_ = 8u * 1024u * 1024u;
+    // What dense_mask_ currently covers, for the proximity queries. mask_covers_all_ means every
+    // inflated cell lies inside it, so a cell outside is known free without a hash lookup.
+    Eigen::Vector3i mask_origin_ = Eigen::Vector3i::Zero();
+    Eigen::Vector3i mask_dims_ = Eigen::Vector3i::Zero();
+    bool mask_covers_all_ = false;
+    // Bounding box of the inflated set; queries never look outside it.
+    Eigen::Vector3i inflated_lo_ = Eigen::Vector3i::Zero();
+    Eigen::Vector3i inflated_hi_ = Eigen::Vector3i::Constant(-1);
+    bool has_inflated_ = false;
 
     double occupancy_thickness_ = 0.0;
     bool accumulate_ = true;
     double map_window_radius_ = 25.0;
     /// Set by any mutation of occupied_voxels_raw_; gates the per-scan rebuild of the derived
-    /// inflated set / bounds / KD-tree, which are a pure function of it. Starts true so the
+    /// inflated set / bounds / heat field, which are a pure function of it. Starts true so the
     /// first scan always builds them. See the gate in update_from_scan().
     bool occupied_dirty_ = true;
     double frontier_radius_ = 18.0;
@@ -483,10 +498,6 @@ private:
     int scans_since_prune_ = 0;
     static constexpr int kScansPerPrune = 10;   // amortise the O(N) window prune
     std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>> continuous_inflated_bounds_;
-
-    std::vector<Eigen::Vector3d> inflated_centers_;
-    std::unique_ptr<Vector3dAdaptor> kd_adaptor_;
-    std::unique_ptr<KDTreeType> kdtree_;
 
     std::vector<Eigen::Vector3d> virtual_obstacles_;
 };
