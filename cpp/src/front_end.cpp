@@ -344,6 +344,11 @@ FrontEndSFC::get_corridors_astar(const Eigen::Vector3d &start_pos,
   }
   auto t_astar = std::chrono::high_resolution_clock::now();
   const std::size_t raw_cells = raw_path.size();
+  // The smoother works on the planner's own copy of the LAST search's path, and that is not
+  // necessarily raw_path: after a soft pass it holds the soft path IN FULL, straight through
+  // the obstacle -- the truncation above only shortened the local copy -- and it holds it even
+  // when the soft path was not adopted. Hand the smoother the path that was actually chosen.
+  astar_planner_->set_path(raw_path);
   auto astar_path = astar_planner_->sfc_smoother();
 
   auto t_end = std::chrono::high_resolution_clock::now();
