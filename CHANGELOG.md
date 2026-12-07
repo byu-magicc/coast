@@ -23,7 +23,10 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
   repair step merged path segments without checking line of sight, so it could replace two thin
   corridors with one zero-width corridor through an obstacle's inflation. Merges now require a
   clear line of sight. Over 150 random pillar fields, violations fell from 24 to 1 (0.5 m
-  voxels) and 59 to 1 (0.25 m), with no obstacle contacts. (#52)
+  voxels) and 59 to 1 (0.25 m), with no obstacle contacts. Plans are refused more often in
+  dense clutter as a result: in the offline forest benchmark at 15% density, 21 of 80 runs
+  reach the goal instead of 27-28 (the same forests in repeated runs). The refused plans cut
+  through inflation further ahead than the harness flies before replanning. (#52)
 
 ## [0.1.0] - 2026-12-07
 

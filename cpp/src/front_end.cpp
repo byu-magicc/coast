@@ -507,10 +507,13 @@ FrontEndSFC::get_corridors_astar(const Eigen::Vector3d &start_pos,
   }
   // --- REPAIR DEGENERATE CORRIDORS ---------------------------------------------------------
   //
-  // A corridor with a lateral half-width of zero is NOT unsafe. The box is already inset by
-  // hull + obstacle_margin, so every point inside it -- including on the wall -- keeps the
-  // CENTRE OF MASS that far from the obstacle surface, and the trajectory tracks the centre of
-  // mass. A zero-width corridor is a line, and a straight trajectory down that line is fine.
+  // A corridor with a lateral half-width of zero is NOT unsafe, PROVIDED ITS AXIS IS CLEAR. The
+  // box is already inset by hull + obstacle_margin, so every point inside it -- including on
+  // the wall -- keeps the CENTRE OF MASS that far from the obstacle surface, and the trajectory
+  // tracks the centre of mass. A zero-width corridor is a line, and a straight trajectory down
+  // that line is fine. The proviso matters: build_bounds clamps every face at max(0, ...), so
+  // an axis that itself cuts through inflation also comes out as a zero-width corridor, and
+  // that line runs through the obstacle (#52).
   //
   // It is INFEASIBLE. Every control point of the B-spline must lie inside the corridor (the
   // convex-hull property), so a collapsed axis pins them all to a plane and the spline cannot
@@ -526,8 +529,12 @@ FrontEndSFC::get_corridors_astar(const Eigen::Vector3d &start_pos,
   // offending corridors -- fragmenting the chain, clearing reached_goal, and stalling the
   // vehicle. This keeps the chain contiguous and never moves an endpoint.
   //
-  // The acceptance test is the same test that found the problem: a merged axis that cuts an
-  // obstacle is shrunk to zero by the builder itself, so a bad merge cannot be accepted.
+  // A merge is accepted only if the merged segment has a clear line of sight AND the number of
+  // degenerate corridors falls. The count alone is not enough: two thin corridors merged into
+  // ONE zero-width corridor through an obstacle's inflation lower it from 2 to 1, and that
+  // corridor pins the trajectory onto a line through the obstacle (#52). Line of sight is the
+  // same test the smoother uses to accept a segment in the first place, so a merged segment
+  // is held to the same standard as every other segment in the chain.
   if (config_.sfc_min_usable_width > 0.0 && corridors.size() > 1) {
     auto narrowest = [](const sfc::SFCResult & c) {
       double m = std::numeric_limits<double>::infinity();
@@ -547,6 +554,12 @@ FrontEndSFC::get_corridors_astar(const Eigen::Vector3d &start_pos,
         out.push_back(build_corridor(i, i == continuous_path.size() - 1));
       }
       return out;
+    };
+    // The voxel holding a path point, as the search indexed it (start_idx uses the same floor).
+    auto to_cell = [res](const Eigen::Vector3d & p) {
+      return Eigen::Vector3i(static_cast<int>(std::floor(p.x() / res)),
+                             static_cast<int>(std::floor(p.y() / res)),
+                             static_cast<int>(std::floor(p.z() / res)));
     };
 
     for (int attempt = 0; attempt < config_.sfc_max_repairs && continuous_path.size() > 2;
@@ -591,23 +604,18 @@ FrontEndSFC::get_corridors_astar(const Eigen::Vector3d &start_pos,
         // Both samples are n=1 in sim on a map with documented bimodality, so this is a
         // provisional call, not a proof. Re-check it with several paired runs before removing.
         if (continuous_path.size() <= 3) continue;   // would leave a single corridor
+        // The merged segment, [drop - 1] -> [drop + 1], must itself be collision-free (see
+        // above, #52). Test it BEFORE rebuilding: a rejected merge then costs one ray walk
+        // instead of a rebuild of every corridor in the chain.
+        if (!astar_planner_->is_line_of_sight_clear(to_cell(continuous_path[drop - 1]),
+                                                    to_cell(continuous_path[drop + 1]))) {
+          continue;
+        }
         const auto saved_path = continuous_path;
         const auto saved_cor = corridors;
         continuous_path.erase(continuous_path.begin() + static_cast<long>(drop));
-        // The merged segment must itself be collision-free. Counting degenerate corridors is
-        // not enough: merging two thin corridors into ONE zero-width corridor that cuts
-        // through an obstacle's inflation lowers the count, and that corridor then pins the
-        // trajectory onto a line through the obstacle (#52). Use the same line-of-sight test
-        // the smoother uses to accept a segment in the first place.
-        auto to_cell = [&](const Eigen::Vector3d & p) {
-          return Eigen::Vector3i(static_cast<int>(std::floor(p.x() / res)),
-                                 static_cast<int>(std::floor(p.y() / res)),
-                                 static_cast<int>(std::floor(p.z() / res)));
-        };
-        const bool merged_clear = astar_planner_->is_line_of_sight_clear(
-            to_cell(continuous_path[drop - 1]), to_cell(continuous_path[drop]));
         corridors = rebuild_all();
-        if (merged_clear && n_degenerate(corridors) < before) { fixed = true; break; }
+        if (n_degenerate(corridors) < before) { fixed = true; break; }
         continuous_path = saved_path;
         corridors = saved_cor;
       }
