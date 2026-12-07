@@ -10,12 +10,44 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- `FrontEndConfig.heat_from_inflated_boundary` (and
+  `SparseVoxelGrid::set_heat_from_inflated_boundary`), off by default: measure the heat field
+  from the inflated boundary face, so `heat_radius` is the real width of the halo. The default
+  measure, unchanged, starts from raw voxel centres and so leaves a dead zone where inflation
+  (stamped as a cube) has already claimed the cells: at 0.5 m voxels and 0.69 m inflation, any
+  `heat_radius` up to 0.56 m produces no field and the default 1.0 m peaks at 0.44. It is not
+  the default because it changes A*'s routes, and in the offline forest benchmark those routes
+  collided more often (15% density, 80 paired forests: 1 -> 4). The collisions came from a
+  separate front-end bug that those routes reached more often, not from the heat field; with
+  it fixed, neither measure collided. See `SparseVoxelGrid::heat_at`. (#60)
+- `SparseVoxelGrid::set_dense_cell_budget` (default 8M cells, at most ~40 MB): bounds the dense
+  scratch box the map rebuild works in. Past it, inflation uses the exact hashed construction
+  and the heat field is confined to a cube around the sensor. (#60)
+
 ### Changed
 
 - README: the `pip install coast-planner` path is self-contained. *Check that it works*
   (`coast-planner-demo`) and the virtual-environment tips (PowerShell, conda) sit under it
   rather than inside the from-source steps, and in-page links that don't work on the PyPI page
   are replaced. (#62)
+- **Map update ~5x faster: the heat field and inflation are built densely.** The heat
+  (proximity) field is built the way SANDO builds its static heat map: a precomputed spherical
+  stencil stamped into a dense array over the inflated set's bounding box, combined by max. The
+  inflated set is stamped into a byte mask, so each cell is hashed once instead of once per
+  overlapping box. Both produce exactly the same values as before, so planning is unchanged.
+  On the simulator's own forests (one process per core, i7-7700) mean `update_from_scan` went
+  28.7 -> 5.1 ms (easy, 5% density) and 45.7 -> 8.8 ms (medium, 10%), p99 59.1 -> 9.5 and
+  75.6 -> 14.9 ms; map update plus planning exceeded 20 ms on 77% and 95% of cycles, now 0.4%
+  and 8.2%. `SparseVoxelGrid::get_heat()` now returns a dense `mapping::HeatField` instead of an
+  `unordered_map`. (#60)
+
+### Fixed
+
+- `tools/monte_carlo`: since #57 the geofence is centred on the world origin, and the harness's
+  x extent put the wall at 75 m while every goal is at x = 105 m, so no trial could reach its
+  goal (every one stalled at about 70% progress). (#60)
 
 ## [0.1.0] - 2026-12-07
 

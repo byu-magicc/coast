@@ -176,7 +176,11 @@ struct FrontEndConfig {
     double astar_clearance_cost = 0.0;
     // --- Proximity ("heat") field ---------------------------------------------------------
     // Width, m, of the halo beyond the inflated boundary over which a graded proximity cost
-    // decays from 1 to 0. <= 0 disables the field and costs nothing to maintain.
+    // decays linearly from 1 to 0. <= 0 disables the field and costs nothing to maintain.
+    // CAUTION: by default the distance is measured from raw voxel centres, so the effective
+    // halo is narrower than this number and a small radius can produce no field at all -- see
+    // heat_from_inflated_boundary and SparseVoxelGrid::heat_at. The field is built densely in
+    // the same pass as inflation; its stencil grows with the cube of the radius.
     //
     // This is the soft half of obstacle avoidance. The inflated set is binary -- flyable or not
     // -- so a search using it alone has no reason to prefer the middle of a gap over grazing its
@@ -191,6 +195,13 @@ struct FrontEndConfig {
     // A* prefers a step toward the goal only while the step multiplier is under the heuristic
     // weight. Raise heat_weight and you must raise astar_heuristic_weight with it.
     double heat_weight = 0.6;
+    // Measure heat from the inflated boundary face, so heat_radius means what it says (the
+    // default measure leaves a dead zone; see SparseVoxelGrid::heat_at). Off by default: it
+    // changes A*'s routes, and in the offline forest benchmark those routes collided more often
+    // (15% density, 80 forests: 1 -> 4). The collisions came from a front-end bug the new routes
+    // ran into more often (the smoother used the soft-obstacle A* path, through the obstacle;
+    // see SparseVoxelGrid::heat_at), not from the heat field. Re-measure once that is fixed.
+    bool heat_from_inflated_boundary = false;
     // Weight on the A* heuristic. >1 is weighted A*: faster and greedier, at the cost of
     // optimality. It also sets the CEILING for every step-cost term above, so it is raised here
     // from the historical hardcoded 2.0 to leave room for the heat field.

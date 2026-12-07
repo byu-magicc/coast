@@ -59,15 +59,10 @@ struct VoxelGridData {
   const std::vector<std::pair<Eigen::Vector3d, Eigen::Vector3d>>
       *continuous_inflated_bounds = nullptr;
   /// Proximity cost in [0, 1] per cell; null or empty means the field is off.
-  const std::unordered_map<Eigen::Vector3i, float, Vector3iHash> *heat =
-      nullptr;
+  const mapping::HeatField *heat = nullptr;
 
   double heat_at(const Eigen::Vector3i &c) const {
-    if (!heat) {
-      return 0.0;
-    }
-    auto it = heat->find(c);
-    return it == heat->end() ? 0.0 : static_cast<double>(it->second);
+    return heat ? static_cast<double>(heat->at(c)) : 0.0;
   }
 
   bool has_occupancy() const {

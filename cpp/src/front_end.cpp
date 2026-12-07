@@ -51,6 +51,7 @@ FrontEndSFC::FrontEndSFC(const FrontEndConfig &config,
   // scans arrive at 10 Hz -- but it makes offline corridor-width measurements meaningless
   // unless the radius is set BEFORE the map is loaded.
   discrete_grid_->set_heat_radius(config_.heat_radius);
+  discrete_grid_->set_heat_from_inflated_boundary(config_.heat_from_inflated_boundary);
 
   // Guard the invariant that makes A* work at all. If the worst-case step
   // multiplier reaches the heuristic weight, stepping toward the goal stops
