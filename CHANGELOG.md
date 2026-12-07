@@ -10,6 +10,13 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
 
 ## [Unreleased]
 
+### Changed
+
+- README: the `pip install coast-planner` path is self-contained. *Check that it works*
+  (`coast-planner-demo`) and the virtual-environment tips (PowerShell, conda) sit under it
+  rather than inside the from-source steps, and in-page links that don't work on the PyPI page
+  are replaced. (#62)
+
 ## [0.1.0] - 2026-12-07
 
 First public release of **COAST** (Corridor-Optimized Aerially-Safe Trajectories): a real-time
