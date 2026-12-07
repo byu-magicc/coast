@@ -27,6 +27,14 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
   dense clutter as a result: in the offline forest benchmark at 15% density, 21 of 80 runs
   reach the goal instead of 27-28 (the same forests in repeated runs). The refused plans cut
   through inflation further ahead than the harness flies before replanning. (#52)
+- When A* could not reach the goal, the plan could end inside an obstacle's inflation. The
+  soft-obstacle fallback search is cut at its first blocked cell, but the smoother was handed
+  the whole soft path, through the obstacle, and was handed it even when the fallback was not
+  used. A goal behind a wall gave a "successful" plan that came 0.25 m from the wall (drone
+  radius 0.49 m). In the offline forest benchmark (80 forests each at 10, 15 and 20% density)
+  this was the source of the remaining collisions: 1 -> 0 at 15% with the corridor-repair fix
+  already applied, and 4 -> 0 with `heat_from_inflated_boundary`. Worst-case planning time fell
+  too (p90 of per-run maximum at 15%: 103 -> 80 ms).
 
 ## [0.1.0] - 2026-12-07
 
