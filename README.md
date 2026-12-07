@@ -1,5 +1,7 @@
 # COAST: Corridor-Optimized Aerially-Safe Trajectories
 
+[![PyPI](https://img.shields.io/pypi/v/coast-planner)](https://pypi.org/project/coast-planner/)
+[![Python](https://img.shields.io/pypi/pyversions/coast-planner)](https://pypi.org/project/coast-planner/)
 [![CI](https://github.com/byu-magicc/coast/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/byu-magicc/coast/actions/workflows/ci.yml)
 [![arXiv](https://img.shields.io/badge/arXiv-2611.22447-b31b1b)](https://arxiv.org/abs/2611.22447)
 [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue)](https://github.com/byu-magicc/coast/blob/main/LICENSE)
@@ -44,10 +46,46 @@ Each stage is described in [docs/how-it-works.md](https://github.com/byu-magicc/
 
 ## Installation
 
-COAST installs from this repository with `pip`, which downloads its dependencies (Eigen,
-OSQP, pybind11, NumPy) and compiles the planner. The first install takes a few minutes.
+```bash
+pip install coast-planner            # Python 3.9–3.15 on Linux, macOS and Windows
+pip install "coast-planner[viz]"     # optional: plotting with matplotlib
+```
 
-### 1. Prerequisites (one-time)
+Prebuilt wheels are provided, so no compiler is needed. Installing into a virtual environment
+is recommended:
+
+| | Create | Activate |
+|---|---|---|
+| Linux / macOS | `python3 -m venv .venv` | `source .venv/bin/activate` |
+| Windows (PowerShell) | `py -m venv .venv` | `.venv\Scripts\Activate.ps1` |
+
+If PowerShell refuses to activate ("running scripts is disabled"), run
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once and activate again. If you use
+Anaconda, run `conda deactivate` first, so conda's `(base)` environment doesn't mix with the
+venv. In a new terminal, activate the environment again before using COAST.
+
+### Check that it works
+
+```bash
+coast-planner-demo
+```
+
+This opens plots of a free-space trajectory and of a planned path around two obstacles. If
+plot windows can't open on your machine (for example, Python without Tcl/Tk, or a remote
+session), the demo explains why and saves the plots as PNG files in `coast_demo_plots/`
+instead. The planner itself works either way.
+
+`coast-planner-demo --env hard` plans through a harder environment: three staggered rows of
+pillars and then a window in a wall. You can also design your own environments as JSON files
+to test the planner on; see
+[Test environments](https://github.com/byu-magicc/coast/blob/main/docs/python.md#test-environments-and-the-demo).
+
+### From source (to modify the code or run the examples)
+
+Installing from the repository compiles the planner; `pip` downloads its dependencies (Eigen,
+OSQP, pybind11, NumPy). The first install takes a few minutes.
+
+#### 1. Prerequisites (one-time)
 
 You need Python 3.9 or newer, git, and a C++17 compiler:
 
@@ -57,7 +95,7 @@ You need Python 3.9 or newer, git, and a C++17 compiler:
 | macOS | `xcode-select --install` (Python 3 from [python.org](https://www.python.org/downloads/) or Homebrew) |
 | Windows | [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the workload **"Desktop development with C++"**, [Git](https://git-scm.com/download/win), and Python from [python.org](https://www.python.org/downloads/) (keep the installer's default **"tcl/tk and IDLE"** option; plot windows need it) |
 
-### 2. Download and install
+#### 2. Download and install
 
 Linux / macOS:
 
@@ -79,26 +117,11 @@ py -m venv .venv
 pip install ".[viz]"
 ```
 
-If PowerShell refuses to activate ("running scripts is disabled"), run
-`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once and activate again. If you use
-Anaconda, run `conda deactivate` first, so conda's `(base)` environment doesn't mix with the
-venv. In a new terminal, activate the environment again before using COAST.
+The virtual-environment tips above (PowerShell, conda, new terminals) apply here too.
 
-### 3. Check that it works
+#### 3. Check that it works
 
-```bash
-coast-planner-demo
-```
-
-This opens plots of a free-space trajectory and of a planned path around two obstacles. If
-plot windows can't open on your machine (for example, Python without Tcl/Tk, or a remote
-session), the demo explains why and saves the plots as PNG files in `coast_demo_plots/`
-instead. The planner itself works either way.
-
-`coast-planner-demo --env hard` plans through a harder environment: three staggered rows of
-pillars and then a window in a wall. You can also design your own environments as JSON files
-to test the planner on; see
-[Test environments](https://github.com/byu-magicc/coast/blob/main/docs/python.md#test-environments-and-the-demo).
+Run `coast-planner-demo`, as described above.
 
 To modify the code, install in editable mode instead: `pip install -e ".[viz,test]"`. Python
 edits then apply immediately; re-run it after changing C++. To use the C++ library directly
@@ -142,7 +165,7 @@ plt.show()
 - **Start planning once the vehicle is airborne.** COAST plans flight through the air. Take
   off and land with a simple vertical move, and hand over to COAST in between. A start resting
   on the ground (altitude 0) is outside the region it plans in. The
-  [ROSflight integration](#use-with-ros-2-and-rosflight) does this: it flies straight up to the
+  [ROSflight integration](https://github.com/byu-magicc/coast#use-with-ros-2-and-rosflight) does this: it flies straight up to the
   first waypoint's altitude, activates COAST for the mission, and descends straight down after
   the last waypoint. Vehicles with no ground to take off from, such as underwater vehicles,
   don't need this: set `min_altitude` below the operating region (negative values are allowed).

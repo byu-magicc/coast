@@ -10,7 +10,70 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
 
 ## [Unreleased]
 
-The first release, 0.1.0, will be cut from this section.
+### Added
+
+- `FrontEndConfig.heat_from_inflated_boundary` (and
+  `SparseVoxelGrid::set_heat_from_inflated_boundary`), off by default: measure the heat field
+  from the inflated boundary face, so `heat_radius` is the real width of the halo. The default
+  measure, unchanged, starts from raw voxel centres and so leaves a dead zone where inflation
+  (stamped as a cube) has already claimed the cells: at 0.5 m voxels and 0.69 m inflation, any
+  `heat_radius` up to 0.56 m produces no field and the default 1.0 m peaks at 0.44. It is not
+  the default because it changes A*'s routes, and in the offline forest benchmark those routes
+  collided more often (15% density, 80 paired forests: 1 -> 4). The collisions came from a
+  separate front-end bug that those routes reached more often, not from the heat field; with
+  it fixed, neither measure collided. See `SparseVoxelGrid::heat_at`. (#60)
+- `SparseVoxelGrid::set_dense_cell_budget` (default 8M cells, at most ~40 MB): bounds the dense
+  scratch box the map rebuild works in. Past it, inflation uses the exact hashed construction
+  and the heat field is confined to a cube around the sensor. (#60)
+
+### Changed
+
+- README: the `pip install coast-planner` path is self-contained. *Check that it works*
+  (`coast-planner-demo`) and the virtual-environment tips (PowerShell, conda) sit under it
+  rather than inside the from-source steps, and in-page links that don't work on the PyPI page
+  are replaced. (#62)
+- **Map update ~5x faster: the heat field and inflation are built densely.** The heat
+  (proximity) field is built the way SANDO builds its static heat map: a precomputed spherical
+  stencil stamped into a dense array over the inflated set's bounding box, combined by max. The
+  inflated set is stamped into a byte mask, so each cell is hashed once instead of once per
+  overlapping box. Both produce exactly the same values as before, so planning is unchanged.
+  On the simulator's own forests (one process per core, i7-7700) mean `update_from_scan` went
+  28.7 -> 5.1 ms (easy, 5% density) and 45.7 -> 8.8 ms (medium, 10%), p99 59.1 -> 9.5 and
+  75.6 -> 14.9 ms; map update plus planning exceeded 20 ms on 77% and 95% of cycles, now 0.4%
+  and 8.2%. `SparseVoxelGrid::get_heat()` now returns a dense `mapping::HeatField` instead of an
+  `unordered_map`. (#60)
+- **No KD-tree in the voxel map.** `is_occupied_radius`, `get_obstacles_in_radius` and
+  `nearest_obstacle_distance` now answer from the dense inflation mask the rebuild already
+  builds, instead of from a KD-tree over every inflated cell centre that was rebuilt on each
+  scan. They return exactly the same points (tested against a KD-tree built the old way, on
+  every path through the grid). Mean `update_from_scan` on the simulator's forests went
+  5.1 -> 2.9 ms (easy) and 8.8 -> 5.2 ms (medium), p99 9.5 -> 5.8 and 14.9 -> 9.7 ms; map update
+  plus planning exceeded 20 ms on 0% and 3.8% of cycles. nanoflann is no longer compiled into
+  the library; it stays vendored because the tests use it as the reference. (#61)
+
+### Fixed
+
+- `tools/monte_carlo`: since #57 the geofence is centred on the world origin, and the harness's
+  x extent put the wall at 75 m while every goal is at x = 105 m, so no trial could reach its
+  goal (every one stalled at about 70% progress). (#60)
+- Corridor construction could depend on the order in which the obstacle query returned
+  equally distant points: the face-shrinking pass is greedy and sorted by distance alone with
+  an unstable sort. A constructed tie gave a +x end cap of 2.75 m in one order and 4.0 m in the
+  other. Ties now break on the projected coordinates, so a corridor depends only on the
+  obstacle set. (#61)
+
+## [0.1.0] - 2026-12-07
+
+First public release of **COAST** (Corridor-Optimized Aerially-Safe Trajectories): a real-time
+minimum-snap B-spline trajectory planner with Safe Flight Corridors, as a C++17 library and the
+`coast-planner` Python package.
+
+```bash
+pip install coast-planner
+```
+
+Prebuilt wheels: CPython 3.9–3.15 on Linux (x86_64, aarch64), macOS (Intel, Apple Silicon)
+and Windows (x86_64).
 
 ### Added
 
@@ -31,7 +94,7 @@ The first release, 0.1.0, will be cut from this section.
 - **Wheel builds** (`.github/workflows/wheels.yml`, cibuildwheel): CPython 3.9–3.14 wheels for
   Linux (x86_64, aarch64), macOS (Intel, Apple Silicon) and Windows (x86_64), each tested in a
   clean environment, plus a tested sdist. Publishing to TestPyPI and PyPI through trusted
-  publishing. (#17)
+  publishing. (#30)
 - **Unconstrained minimum-snap solvers** for clamped and natural uniform B-splines
   (`MinSnapEvalClamped`, `MinSnapEvalNatural`). The optimal control points are a closed-form
   linear map of the boundary states, `C = SE · Q`, so a free-space solve is one matrix product.
@@ -71,23 +134,10 @@ The first release, 0.1.0, will be cut from this section.
 - Contributing guide, code of conduct (Contributor Covenant 2.1), and issue and
   pull-request templates. (#24)
 - `CITATION.cff` with authors and ORCIDs (GitHub's "Cite this repository" button; read by
-  Zenodo for release DOIs), and a Citing section in the README. (#15)
+  Zenodo for release DOIs), and a Citing section in the README. (#33)
 
 - Release check: the Wheels workflow verifies that the tag, `pyproject.toml`, `CITATION.cff`
   and `CHANGELOG.md` agree on the version (and release date) before anything is published.
-
-- `FrontEndConfig.heat_from_inflated_boundary` (and
-  `SparseVoxelGrid::set_heat_from_inflated_boundary`), off by default: measure the heat field
-  from the inflated boundary face, so `heat_radius` is the real width of the halo. The default
-  measure, unchanged, starts from raw voxel centres and so leaves a dead zone where inflation
-  (stamped as a cube) has already claimed the cells: at 0.5 m voxels and 0.69 m inflation, any
-  `heat_radius` up to 0.56 m produces no field and the default 1.0 m peaks at 0.44. It is not
-  the default because it changes A*'s routes, and in the offline forest benchmark those routes
-  ran into the open corridor-containment gaps more often (15% density, 80 paired forests:
-  collisions 3 -> 5 at the default weight). See `SparseVoxelGrid::heat_at`.
-- `SparseVoxelGrid::set_dense_cell_budget` (default 8M cells, at most ~40 MB): bounds the dense
-  scratch box the map rebuild works in. Past it, inflation uses the exact hashed construction
-  and the heat field is confined to a cube around the sensor.
 
 ### Changed
 
@@ -134,36 +184,16 @@ The first release, 0.1.0, will be cut from this section.
 - **Renamed the Python package to COAST's name:** install with `pip install coast-planner`,
   import as `coast_planner` (previously `min-snap` / `min_snap`, never published). The C++
   library target `min_snap_engine` and the `MIN_SNAP_*` CMake options are unchanged, so C++
-  consumers such as roscopter are unaffected.
+  consumers such as roscopter are unaffected. (#32)
 - Python packaging metadata for PyPI: SPDX license expression (BSD-3-Clause), keywords,
   classifiers and project URLs; `requires-python` raised to 3.9 (3.8 is end-of-life and was
-  never tested). (#17)
+  never tested). (#30)
 - `TrajectoryPlanner` takes a `std::shared_ptr<mapping::SparseVoxelGrid>` rather than a list
   of obstacle boxes. The Python bindings were rebuilt for this API. (#2)
 - `optimize.cpp` includes `<osqp.h>` instead of `<osqp/osqp.h>`, so OSQP installed outside a
   default include path (or the bundled copy) works. (#7)
 - README brought up to date: corrected defaults, Python API reference, cross-platform
   build commands, known limitations. (#8)
-
-- **Map update ~5x faster: the heat field and inflation are built densely.** The heat
-  (proximity) field is built the way SANDO builds its static heat map: a precomputed spherical
-  stencil stamped into a dense array over the inflated set's bounding box, combined by max. The
-  inflated set is stamped into a byte mask, so each cell is hashed once instead of once per
-  overlapping box. Both produce exactly the same values as before, so planning is unchanged.
-  On the simulator's own forests (one process per core, i7-7700) mean `update_from_scan` went
-  28.7 -> 5.1 ms (easy, 5% density) and 45.7 -> 8.8 ms (medium, 10%), p99 59.1 -> 9.5 and
-  75.6 -> 14.9 ms; map update plus planning exceeded 20 ms on 77% and 95% of cycles, now 0.4%
-  and 8.2%. `SparseVoxelGrid::get_heat()` now returns a dense `mapping::HeatField` instead of an
-  `unordered_map`.
-
-- **No KD-tree in the voxel map.** `is_occupied_radius`, `get_obstacles_in_radius` and
-  `nearest_obstacle_distance` now answer from the dense inflation mask the rebuild already
-  builds, instead of from a KD-tree over every inflated cell centre that was rebuilt on each
-  scan. They return exactly the same points (tested against a KD-tree built the old way, on
-  every path through the grid). Mean `update_from_scan` on the simulator's forests went
-  5.1 -> 2.9 ms (easy) and 8.8 -> 5.2 ms (medium), p99 9.5 -> 5.8 and 14.9 -> 9.7 ms; map update
-  plus planning exceeded 20 ms on 0% and 3.8% of cycles. nanoflann is no longer compiled into
-  the library; it stays vendored because the tests use it as the reference.
 
 ### Removed
 
@@ -174,14 +204,6 @@ The first release, 0.1.0, will be cut from this section.
 
 ### Fixed
 
-- Corridor construction could depend on the order in which the obstacle query returned
-  equally distant points: the face-shrinking pass is greedy and sorted by distance alone with
-  an unstable sort. A constructed tie gave a +x end cap of 2.75 m in one order and 4.0 m in the
-  other. Ties now break on the projected coordinates, so a corridor depends only on the
-  obstacle set.
-- `tools/monte_carlo`: since #57 the geofence is centred on the world origin, and the harness's
-  x extent put the wall at 75 m while every goal is at x = 105 m, so no trial could reach its
-  goal (every one stalled at about 70% progress).
 - `coast-planner-demo` opens plot windows from a Python 3.13.0 virtual environment on Windows,
   where Tcl can't find its library ("Can't find a usable init.tcl"; fixed upstream in 3.13.1):
   it points Tcl at the base installation and retries. (#48; restored after #49 overwrote it,
@@ -204,4 +226,5 @@ The first release, 0.1.0, will be cut from this section.
 - README: the Ubuntu prerequisites now include `python3-dev`, without which `pip install`
   fails on a fresh install. (#46)
 
-[Unreleased]: https://github.com/byu-magicc/coast/commits/main
+[Unreleased]: https://github.com/byu-magicc/coast/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/byu-magicc/coast/releases/tag/v0.1.0
