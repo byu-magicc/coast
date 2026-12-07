@@ -77,8 +77,8 @@ that project's environment (prebuilt wheels, no compiler needed), or the latest 
 version straight from GitHub:
 
 ```bash
-pip install coast-planner                                                                  # release
-pip install "coast-planner @ git+https://github.com/byu-magicc/Minimum-Snap-Trajectories.git"  # development
+pip install coast-planner                                                  # release
+pip install "coast-planner @ git+https://github.com/byu-magicc/coast.git"  # development
 ```
 
 Nothing needs to be installed system-wide besides a C/C++ compiler and git. pip fetches
@@ -212,7 +212,7 @@ python/examples/        benchmark.py (timing), plot_demo.py (visualization)
 
 The original pure-Python prototype that the C++ engine was ported from, and the `data/`
 benchmark figures, are no longer on `main`. They are preserved on the
-[`legacy/python-prototype`](https://github.com/byu-magicc/Minimum-Snap-Trajectories/tree/legacy/python-prototype)
+[`legacy/python-prototype`](https://github.com/byu-magicc/coast/tree/legacy/python-prototype)
 branch and the `prototype-archive` tag (`git checkout prototype-archive`). Several C++ files
 are direct ports and say so in their header comments; the prototype is **not** kept in sync
 with the C++ engine.
