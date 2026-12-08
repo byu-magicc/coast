@@ -10,6 +10,11 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
 
 ## [Unreleased]
 
+### Added
+
+- `docs/images/architecture.png`: the architecture diagram as a 2560 × 1380 PNG, for slides
+  and documents that can't use SVG; linked under the diagram in the README. (#65)
+
 ### Changed
 
 - README: the `pip install coast-planner` path is self-contained. *Check that it works*
