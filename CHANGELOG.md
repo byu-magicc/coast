@@ -13,7 +13,7 @@ into a version (see [`RELEASING.md`](RELEASING.md)).
 ### Changed
 
 - CI: pushes to `main` that change only `README.md`, `CHANGELOG.md` or `CITATION.cff` no
-  longer rebuild every wheel; pull requests and releases still check the packaging. (#63)
+  longer rebuild every wheel; pull requests and releases still check the packaging. (#64)
 - README: the `pip install coast-planner` path is self-contained. *Check that it works*
   (`coast-planner-demo`) and the virtual-environment tips (PowerShell, conda) sit under it
   rather than inside the from-source steps, and in-page links that don't work on the PyPI page
