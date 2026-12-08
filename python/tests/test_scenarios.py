@@ -77,7 +77,10 @@ def test_unknown_config_field_is_rejected():
 
 
 def test_voxel_resolution_and_no_horizon_reach_the_planner():
-    sc = Scenario.from_dict({"start": [0, 0, -2], "goal": [40, 0, -2], "voxel_resolution": 0.4})
+    # max_solve_time_ms=0: no wall-clock budget. This 40 m plan has been cut off at the default
+    # 60 ms on a slow macOS CI runner (168 ms total); locally it takes a few milliseconds.
+    sc = Scenario.from_dict({"start": [0, 0, -2], "goal": [40, 0, -2], "voxel_resolution": 0.4,
+                             "config": {"max_solve_time_ms": 0.0}})
     cfg = sc.front_end_config()
     assert cfg.voxel_resolution == 0.4 and sc.grid().resolution == 0.4
     assert cfg.planning_horizon == 0.0  # off: plan all the way to the goal
