@@ -43,6 +43,8 @@ Known limitations, including the exceptions to corridor containment, are listed 
 </p>
 
 Each stage is described in [docs/how-it-works.md](https://github.com/byu-magicc/coast/blob/main/docs/how-it-works.md).
+For slides and documents, a [PNG version](https://raw.githubusercontent.com/byu-magicc/coast/main/docs/images/architecture.png)
+(2560 × 1380) is also available.
 
 ## Installation
 
