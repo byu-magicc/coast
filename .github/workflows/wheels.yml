@@ -6,6 +6,12 @@ name: Wheels
 #   pull requests:  one Python version per platform, as a quick check that packaging works
 #   push to main, manual run, release:  every supported Python version
 #
+# Pushes to main rebuild only when code or packaging changes. README.md, CHANGELOG.md and
+# CITATION.cff only feed the package metadata (PyPI page, version check), which the pull
+# request has already checked and every release re-checks; rebuilding all wheels for them
+# costs two scarce macOS runners per docs merge, and those jobs are often cancelled for lack
+# of capacity, leaving main's commit marked incomplete.
+#
 # Publishing (needs trusted publishing configured on PyPI / TestPyPI, see RELEASING.md):
 #   - TestPyPI: run this workflow manually with "publish to TestPyPI" ticked
 #   - PyPI:     publish a GitHub release
@@ -16,7 +22,7 @@ on:
     paths: ['cpp/**', 'python/**', 'pyproject.toml', 'LICENSE', 'licenses/**', 'README.md', 'CITATION.cff', 'CHANGELOG.md', '.github/**']
   push:
     branches: [main]
-    paths: ['cpp/**', 'python/**', 'pyproject.toml', 'LICENSE', 'licenses/**', 'README.md', 'CITATION.cff', 'CHANGELOG.md', '.github/**']
+    paths: ['cpp/**', 'python/**', 'pyproject.toml', 'LICENSE', 'licenses/**', '.github/workflows/wheels.yml', '.github/scripts/**']
   release:
     types: [published]
   workflow_dispatch:
